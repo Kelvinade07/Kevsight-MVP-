@@ -7,3 +7,4 @@ openpyxl>=3.1
 xlrd>=2.0
 SQLAlchemy>=2.0
 psycopg[binary]>=3.1
+itsdangerous>=2.1
