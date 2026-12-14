@@ -1,6 +1,7 @@
 fastapi>=0.110
 uvicorn[standard]>=0.27
 python-multipart>=0.0.9
+itsdangerous>=1.1.0
 pandas>=2.0
 pdfplumber>=0.11
 openpyxl>=3.1
