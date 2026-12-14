@@ -13,7 +13,7 @@ import pdfplumber
 from fastapi import FastAPI, File, HTTPException, UploadFile, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from starlette.middleware.sessions import SessionMiddleware
-from sqlalchemy import create_engine, String, Integer, DateTime, ForeignKey, JSON, Text, select, desc
+from sqlalchemy import create_engine, String, Integer, DateTime, ForeignKey, JSON, Text, select, desc, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 from pydantic import BaseModel
 
@@ -38,6 +38,7 @@ class User(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     email: Mapped[str] = mapped_column(String(320), unique=True, index=True)
     password_hash: Mapped[str] = mapped_column(String(256))
+    account_type: Mapped[str] = mapped_column(String(20), default="personal", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 class AnalysisRecord(Base):
@@ -61,6 +62,15 @@ app.add_middleware(
 async def initialise_database() -> None:
     if engine is not None:
         Base.metadata.create_all(bind=engine)
+        # Safe additive migration for existing Render databases. Existing accounts
+        # remain in the business workspace; newly registered users choose a type.
+        with engine.begin() as conn:
+            if engine.dialect.name == "postgresql":
+                conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS account_type VARCHAR(20) NOT NULL DEFAULT 'business'"))
+            else:
+                columns = [row[1] for row in conn.execute(text("PRAGMA table_info(users)"))]
+                if "account_type" not in columns:
+                    conn.execute(text("ALTER TABLE users ADD COLUMN account_type VARCHAR(20) NOT NULL DEFAULT 'business'"))
 
 
 def get_db():
@@ -434,6 +444,9 @@ async def register(request: Request):
     data = await request.json()
     email = str(data.get("email", "")).strip().lower()
     password = str(data.get("password", ""))
+    account_type = str(data.get("account_type", "personal")).strip().lower()
+    if account_type not in {"personal", "business"}:
+        raise HTTPException(status_code=400, detail="Choose Personal or Business use.")
     if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
         raise HTTPException(status_code=400, detail="Enter a valid email address.")
     if len(password) < 10 or len(password) > 128:
@@ -444,13 +457,13 @@ async def register(request: Request):
         existing = db.scalar(select(User).where(User.email == email))
         if existing:
             raise HTTPException(status_code=409, detail="An account with this email already exists.")
-        user = User(email=email, password_hash=password_digest(password))
+        user = User(email=email, password_hash=password_digest(password), account_type=account_type)
         db.add(user)
         db.commit()
         db.refresh(user)
         request.session.clear()
         request.session["user_id"] = user.id
-        return {"ok": True, "user": {"email": user.email}}
+        return {"ok": True, "user": {"email": user.email, "account_type": user.account_type}}
     finally:
         db.close()
 
@@ -468,7 +481,7 @@ async def login(request: Request):
             raise HTTPException(status_code=401, detail="Email or password is incorrect.")
         request.session.clear()
         request.session["user_id"] = user.id
-        return {"ok": True, "user": {"email": user.email}}
+        return {"ok": True, "user": {"email": user.email, "account_type": user.account_type}}
     finally:
         db.close()
 
@@ -479,7 +492,7 @@ async def who_am_i(request: Request):
     db = next(db_gen)
     try:
         user = authenticated_user(request, db)
-        return {"authenticated": True, "user": {"email": user.email}}
+        return {"authenticated": True, "user": {"email": user.email, "account_type": user.account_type}}
     finally:
         db.close()
 
@@ -893,15 +906,49 @@ async def home() -> str:
     @media(max-width:850px){.hero{grid-template-columns:1fr;gap:36px;padding:55px 0}.preview-card{max-width:600px;width:100%;transform:none}.auth-section{grid-template-columns:1fr;gap:25px;padding:38px 25px}.auth-card{max-width:500px;width:100%}}
     @media(max-width:600px){.landing{padding:0 16px}.landing-nav{height:68px}.landing-nav-note{display:none}.hero h1{font-size:43px}.feature-grid{grid-template-columns:1fr}.landing-features h2,.auth-intro h2{font-size:28px}.preview-card{padding:17px}.preview-kpis strong{font-size:21px}.landing-footer{gap:12px;flex-wrap:wrap}.auth-section{padding:30px 17px}}
 
+
+    /* Kevsight intelligence workspace */
+    .performance-layout{display:grid;grid-template-columns:minmax(0,1.8fr) minmax(280px,.9fr);gap:16px;margin-top:17px}
+    .bottom-layout{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(340px,1fr);gap:16px;margin-top:16px;align-items:stretch}
+    .performance-card,.insights-card,.transactions-card,.prep-card{margin:0;min-width:0}
+    .period-switch{display:flex;gap:5px;background:var(--surface-alt);padding:4px;border-radius:10px}
+    .period-btn{background:transparent;color:var(--muted);padding:7px 10px;font-size:11px;border:0;border-radius:7px}
+    .period-btn.active{background:var(--accent);color:white}
+    .chart-legend{display:flex;gap:15px;justify-content:flex-end;font-size:11px;color:var(--muted);margin:10px 0}
+    .chart-legend span{display:flex;align-items:center;gap:6px}.chart-legend i{width:8px;height:8px;border-radius:50%;display:inline-block}
+    .legend-income{background:#3478e5}.legend-expense{background:#ef5350}.legend-net{background:#16a36a}
+    .performance-chart{height:245px;position:relative;overflow:hidden;border-bottom:1px solid var(--border);background:repeating-linear-gradient(to bottom,transparent 0,transparent 59px,var(--border) 60px)}
+    .chart-empty{height:100%;display:grid;place-items:center;color:var(--muted);font-size:13px;text-align:center;padding:20px}
+    .chart-columns{height:100%;display:flex;align-items:flex-end;justify-content:space-around;gap:9px;padding:12px 12px 0 34px}
+    .chart-group{height:100%;flex:1;display:flex;align-items:flex-end;justify-content:center;gap:4px;position:relative;min-width:0}
+    .chart-bar{width:min(24px,35%);min-width:5px;border-radius:5px 5px 0 0;display:block}.chart-bar.income{background:#3478e5}.chart-bar.expense{background:#ef5350}
+    .chart-month{position:absolute;bottom:-23px;font-size:10px;color:var(--muted);white-space:nowrap}
+    .chart-columns{padding-bottom:25px}
+    .insights-card{padding:0;overflow:hidden}.insights-heading{background:#173b79;color:white;padding:17px 19px;display:flex;align-items:center;gap:12px}.insights-heading>span{font-size:23px;color:#f9d66a}.insights-heading strong{display:block;font-size:15px}.insights-heading small{display:block;color:#c5d5f1;font-size:10px;margin-top:2px}
+    .insight-items{padding:8px 17px}.insight-item{display:grid;grid-template-columns:30px 1fr;gap:10px;padding:12px 0;border-bottom:1px solid var(--border)}.insight-icon{width:28px;height:28px;border-radius:9px;display:grid;place-items:center;background:var(--accent-soft);color:var(--accent)}.insight-item strong{display:block;font-size:12px;margin-bottom:3px}.insight-item p{font-size:11px;color:var(--muted);margin:0;line-height:1.5}.insight-tag{display:inline-block;margin-top:5px;font-size:9px;border-radius:20px;padding:3px 7px;background:var(--surface-alt);color:var(--muted)}.empty-insight{padding:24px 8px;color:var(--muted);font-size:12px}.insight-foot{padding:10px 17px;color:var(--muted);font-size:10px;background:var(--surface-alt)}
+    .transactions-card .section-head{align-items:flex-start}.transactions-card .controls-row{flex-wrap:nowrap}.transactions-card .search-input{min-width:145px;width:190px}.table-actions{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:12px;flex-wrap:wrap}.table-actions button{font-size:11px;padding:8px 11px}
+    .prep-card .section-head{align-items:flex-start}.quality-pill{font-size:10px;color:#16804b;background:#e8f7ee;padding:6px 9px;border-radius:20px;white-space:nowrap}.prep-content{display:grid;grid-template-columns:125px 1fr;gap:17px;padding:8px 0 14px}.quality-score{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;font-size:10px;color:var(--muted);text-align:center}.quality-ring{width:96px;height:96px;border-radius:50%;display:grid;place-items:center;background:conic-gradient(#16a36a 0deg,#16a36a 342deg,var(--border) 342deg);position:relative}.quality-ring:before{content:"";position:absolute;inset:9px;border-radius:50%;background:var(--surface)}.quality-ring strong{position:relative;font-size:23px;color:var(--text)}.quality-stats h3{font-size:12px;margin:0 0 9px}.quality-stats>div{font-size:11px;color:var(--muted);display:flex;align-items:center;gap:7px;margin:7px 0}.quality-stats>div strong{margin-left:auto;color:var(--text)}.quality-good,.quality-warn,.quality-info{font-weight:800}.quality-good{color:#16a36a}.quality-warn{color:#d97706}.quality-info{color:#3478e5}.quality-stats button{margin-top:7px;font-size:10px;padding:8px 10px}.preview-heading{font-size:11px;font-weight:750;margin:7px 0}.preview-table{max-height:155px}.preview-table table{font-size:10px}.preview-table th,.preview-table td{padding:7px 8px}
+    @media(max-width:1000px){.performance-layout,.bottom-layout{grid-template-columns:1fr}.insights-card{min-height:0}}
+    @media(max-width:620px){.performance-layout,.bottom-layout{gap:11px}.period-switch{width:100%;justify-content:space-between}.section-head{flex-direction:column}.chart-legend{justify-content:flex-start;flex-wrap:wrap}.prep-content{grid-template-columns:100px 1fr;gap:10px}.quality-ring{width:82px;height:82px}.transactions-card .controls-row{width:100%}.transactions-card .search-input{width:auto;min-width:0}}
+
+
+    .container{max-width:none;width:auto;margin:0 25px 55px 245px;padding:24px 20px}
+    .nav-bar{position:fixed;z-index:20;left:16px;top:16px;bottom:16px;width:205px;margin:0;padding:17px 11px;display:flex;flex-direction:column;align-items:stretch;gap:5px;border-radius:16px;box-shadow:var(--shadow);overflow-y:auto}
+    .sidebar-brand{display:flex;align-items:center;gap:10px;padding:5px 6px 20px;border-bottom:1px solid var(--border);margin-bottom:9px}.sidebar-brand .brand-mark{width:36px;height:36px;flex:0 0 36px}.sidebar-brand strong{display:block;font-size:16px}.sidebar-brand small{display:block;font-size:9px;color:var(--muted);line-height:1.4;margin-top:2px}.sidebar-label{font-size:9px;letter-spacing:.12em;font-weight:800;color:var(--muted);padding:10px 9px 5px}.nav-btn{width:100%;text-align:left;padding:11px 12px;font-size:12px;border-radius:9px}.sidebar-spacer{flex:1;min-height:20px}.sidebar-foot{font-size:9px;color:var(--muted);padding:12px 8px 3px;border-top:1px solid var(--border)}
+    header{padding-bottom:15px}.brand-wrap{display:none}.header-actions{margin-left:auto}
+    @media(max-width:850px){.container{margin:0 auto;padding:16px 13px}.nav-bar{position:static;width:auto;bottom:auto;left:auto;top:auto;flex-direction:row;align-items:center;overflow-x:auto;margin-bottom:16px}.sidebar-brand,.sidebar-label,.sidebar-spacer,.sidebar-foot{display:none}.nav-btn{width:auto;white-space:nowrap;text-align:center}.brand-wrap{display:flex}}
+
+
+    .account-type-picker{margin:0 0 16px}.account-type-label{display:block;font-size:12px;font-weight:750;margin-bottom:8px}.account-type-options{display:grid;grid-template-columns:1fr 1fr;gap:9px}.account-type-option{position:relative;border:1px solid var(--border);border-radius:12px;padding:12px;display:flex;flex-direction:column;gap:5px;cursor:pointer;background:var(--surface)}.account-type-option.selected{border:2px solid var(--accent);background:var(--accent-soft);padding:11px}.account-type-option input{position:absolute;top:10px;right:10px;accent-color:var(--accent)}.account-type-option strong{font-size:13px}.account-type-option small{font-size:10px;line-height:1.4;color:var(--muted)}.account-type-icon{font-size:19px;color:var(--accent)}
   </style>
 </head>
 <body>
   <main class="landing" id="landingPage">
-    <nav class="landing-nav"><a class="landing-brand" href="#top"><span class="brand-mark">K</span><span>Kevsight</span></a><span class="landing-nav-note">Financial clarity for growing businesses</span><button class="landing-signin" id="navSignIn">Sign in</button></nav>
-    <section class="hero" id="top"><div class="hero-copy"><div class="eyebrow">BUSINESS INTELLIGENCE, MADE CLEAR</div><h1>See your numbers.<br><em>Understand your business.</em></h1><p>Bring sales and financial data into one clear workspace. Track performance, understand cash flow and turn business records into practical insights.</p><div class="hero-actions"><button id="heroGetStarted">Create free account</button><span>Simple email registration · Your own private workspace</span></div><div class="hero-proof"><span>✓ Sales performance</span><span>✓ Cash-flow visibility</span><span>✓ Financial insights</span></div></div>
+    <nav class="landing-nav"><a class="landing-brand" href="#top"><span class="brand-mark">K</span><span>Kevsight</span></a><span class="landing-nav-note">Financial clarity for everyday life and business</span><button class="landing-signin" id="navSignIn">Sign in</button></nav>
+    <section class="hero" id="top"><div class="hero-copy"><div class="eyebrow">PERSONAL FINANCE & BUSINESS INTELLIGENCE</div><h1>Understand your money.<br><em>Make better decisions.</em></h1><p>Manage personal finances or analyse business performance. Bring your financial data into one clear workspace and turn raw records into practical insights.</p><div class="hero-actions"><button id="heroGetStarted">Create free account</button><span>Simple email registration · Your own private workspace</span></div><div class="hero-proof"><span>✓ Personal finance</span><span>✓ Business performance</span><span>✓ Clear financial insights</span></div></div>
       <div class="preview-card"><div class="preview-top"><div><small>WORKSPACE OVERVIEW</small><h3>Business snapshot</h3></div><span class="live-pill">● SAMPLE VIEW</span></div><div class="preview-kpis"><div><small>Total sales</small><strong>₦8.42m</strong><span>Across selected period</span></div><div><small>Net cash flow</small><strong class="positive">₦2.16m</strong><span>Illustrative data</span></div></div><div class="chart-title">Monthly performance <small>Illustrative</small></div><div class="mini-chart"><div class="chart-y"><span>10m</span><span>5m</span><span>0</span></div><div class="chart-bars"><i style="height:38%"></i><i style="height:52%"></i><i style="height:44%"></i><i style="height:69%"></i><i style="height:61%"></i><i style="height:84%"></i><i style="height:74%"></i><i style="height:96%"></i></div></div><div class="chart-months"><span>Jan</span><span>Feb</span><span>Mar</span><span>Apr</span><span>May</span><span>Jun</span><span>Jul</span><span>Aug</span></div><div class="preview-foot"><span>Sales trends</span><span>Category insights</span><span>Financial reports</span></div></div></section>
     <section class="landing-features"><div><small>ONE WORKSPACE</small><h2>From raw records to confident decisions.</h2></div><div class="feature-grid"><article><b>01</b><h3>Sales analytics</h3><p>Explore revenue, product performance, customer patterns and trends from your business datasets.</p></article><article><b>02</b><h3>Financial statement insights</h3><p>Build a clearer view of profitability, financial position, cash flows and key ratios from company reports.</p></article><article><b>03</b><h3>Business dashboards</h3><p>Bring important metrics, charts and findings together in a practical management view.</p></article></div></section>
-    <section class="auth-section" id="authSection"><div class="auth-intro"><small>GET STARTED WITH KEVSIGHT</small><h2>Your business numbers,<br>in one place.</h2><p>Create an account to keep your analysis history connected to your private workspace.</p><div class="auth-assurance">Your account is protected with password hashing and a secure session cookie.</div></div><div class="auth-card"><div class="auth-tabs"><button class="auth-tab active" id="loginTab">Sign in</button><button class="auth-tab" id="registerTab">Create account</button></div><form id="authForm"><label for="authEmail">Email address</label><input id="authEmail" type="email" autocomplete="email" placeholder="you@company.com" required><label for="authPassword">Password</label><input id="authPassword" type="password" autocomplete="current-password" minlength="10" placeholder="At least 10 characters" required><p class="auth-hint" id="authHint">Welcome back. Sign in to open your workspace.</p><p class="auth-error" id="authError" role="alert"></p><button class="auth-submit" type="submit" id="authSubmit">Sign in to Kevsight</button></form></div></section>
+    <section class="auth-section" id="authSection"><div class="auth-intro"><small>GET STARTED WITH KEVSIGHT</small><h2>Your finances,<br>in one place.</h2><p>Choose a personal or business workspace. Your analysis history stays private to your account.</p><div class="auth-assurance">Your account is protected with password hashing and a secure session cookie.</div></div><div class="auth-card"><div class="auth-tabs"><button class="auth-tab active" id="loginTab">Sign in</button><button class="auth-tab" id="registerTab">Create account</button></div><form id="authForm"><div id="accountTypePicker" class="account-type-picker"><span class="account-type-label">I want to use Kevsight for:</span><div class="account-type-options"><label class="account-type-option selected" for="accountPersonal"><input type="radio" name="accountType" id="accountPersonal" value="personal" checked><span class="account-type-icon">◉</span><strong>Personal</strong><small>Income, spending, budgets and savings</small></label><label class="account-type-option" for="accountBusiness"><input type="radio" name="accountType" id="accountBusiness" value="business"><span class="account-type-icon">▦</span><strong>Business</strong><small>Sales, expenses and performance</small></label></div></div><label for="authEmail">Email address</label><input id="authEmail" type="email" autocomplete="email" placeholder="you@company.com" required><label for="authPassword">Password</label><input id="authPassword" type="password" autocomplete="current-password" minlength="10" placeholder="At least 10 characters" required><p class="auth-hint" id="authHint">Welcome back. Sign in to open your workspace.</p><p class="auth-error" id="authError" role="alert"></p><button class="auth-submit" type="submit" id="authSubmit">Sign in to Kevsight</button></form></div></section>
     <footer class="landing-footer"><span>© 2026 Kevsight</span><span>Finance &amp; Sales Data Intelligence</span></footer>
   </main>
 
@@ -922,10 +969,19 @@ async def home() -> str:
     </header>
 
     <nav class="nav-bar" aria-label="Primary navigation">
-      <button type="button" class="nav-btn active" data-view="analyzeView">Analyze</button>
-      <button type="button" class="nav-btn" data-view="historyView">Data History</button>
-      <button type="button" class="nav-btn" data-view="settingsView">Settings</button>
-      <button type="button" class="nav-btn" data-view="supportView">Support</button>
+      <div class="sidebar-brand"><span class="brand-mark">K</span><div><strong>Kevsight</strong><small>Finance &amp; Business Intelligence</small></div></div>
+      <div class="sidebar-label">WORKSPACE</div>
+      <button type="button" class="nav-btn active" data-view="analyzeView">⌂ &nbsp; Dashboard</button>
+      <button type="button" class="nav-btn" data-view="analyzeView">↗ &nbsp; Cash Flow</button>
+      <button type="button" class="nav-btn" data-view="analyzeView" data-account-types="business">▥ &nbsp; Sales Analytics</button>
+      <button type="button" class="nav-btn" data-view="analyzeView" data-account-types="business">▤ &nbsp; Financial Statements</button>
+      <button type="button" class="nav-btn" data-view="historyView">▣ &nbsp; Reports &amp; History</button>
+      <button type="button" class="nav-btn" data-view="analyzeView">☷ &nbsp; Transactions</button>
+      <button type="button" class="nav-btn" data-view="analyzeView">✣ &nbsp; Data Preparation</button>
+      <div class="sidebar-spacer"></div>
+      <button type="button" class="nav-btn" data-view="settingsView">⚙ &nbsp; Settings</button>
+      <button type="button" class="nav-btn" data-view="supportView">? &nbsp; Help &amp; Support</button>
+      <div class="sidebar-foot">Finance &amp; Business Intelligence</div>
     </nav>
 
     <!-- ANALYZE VIEW -->
@@ -952,7 +1008,7 @@ async def home() -> str:
             <button type="submit" id="analyzeBtn">Analyze Data</button>
           </div>
           <div class="controls-row">
-            <button type="button" class="ghost" id="exportCsvBtn">Export CSV</button>
+            <button type="button" class="ghost" id="exportCsvTopBtn">Export CSV</button>
           </div>
         </form>
         <div class="hint">Supports financial statements, sales exports, and transaction logs in CSV, Excel (.xlsx/.xls), and text-based PDF.</div>
@@ -960,12 +1016,12 @@ async def home() -> str:
 
       <section class="grid-4">
         <div class="kpi-card">
-          <div class="kpi-label">Total Inflow / Sales</div>
+          <div class="kpi-label">Total Income / Sales</div>
           <div class="kpi-val amt-in" id="inflow">$0.00</div>
           <div class="kpi-meta" id="txCountMeta">0 records analyzed</div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-label">Total Outflow</div>
+          <div class="kpi-label">Total Expenses</div>
           <div class="kpi-val amt-out" id="outflow">$0.00</div>
           <div class="kpi-meta">Expenses, fees &amp; payouts</div>
         </div>
@@ -975,86 +1031,33 @@ async def home() -> str:
           <div class="kpi-meta" id="netMeta">Awaiting data</div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-label">Flagged Items</div>
+          <div class="kpi-label">Items to Review</div>
           <div class="kpi-val" id="flagged">0</div>
           <div class="kpi-meta" id="flaggedMeta">$0.00 under review</div>
         </div>
       </section>
 
-      <section class="grid-2">
-        <div class="card" style="margin-bottom:0;">
-          <div class="section-head">
-            <h2 class="section-title">Cash Flow &amp; Outflow Breakdown</h2>
-          </div>
-
-          <div class="flow-bars">
-            <div class="bar-row">
-              <div class="bar-top">
-                <span>Inflow / Sales</span>
-                <span id="inflowBarLabel">$0.00</span>
-              </div>
-              <div class="bar-track">
-                <div class="bar-fill" id="inflowBar" style="width: 0%; background: var(--inflow);"></div>
-              </div>
-            </div>
-            <div class="bar-row">
-              <div class="bar-top">
-                <span>Outflow</span>
-                <span id="outflowBarLabel">$0.00</span>
-              </div>
-              <div class="bar-track">
-                <div class="bar-fill" id="outflowBar" style="width: 0%; background: var(--outflow);"></div>
-              </div>
-            </div>
-          </div>
-
-          <div class="kpi-label" style="margin-bottom:8px;">Top Outflow Categories</div>
-          <div class="cat-list" id="catList">
-            <div class="hint" style="margin:0;">Load sample data or analyze a file to view category visuals.</div>
-          </div>
-        </div>
-
-        <div class="card" style="margin-bottom:0;">
-          <div class="section-head">
-            <h2 class="section-title">Key Findings</h2>
-          </div>
-          <ul class="brief-list" id="briefList">
-            <li>Your analysis summary will appear here after you load sample data or analyse a file.</li>
-          </ul>
-          <div class="flag-box" id="flagBox" style="display:none;">
-            <div class="flag-title">Flagged Fees &amp; Potential Duplicates</div>
-            <div id="flagItems"></div>
-          </div>
-        </div>
+      <section class="performance-layout">
+        <article class="card performance-card">
+          <div class="section-head"><div><h2 class="section-title">Financial Performance</h2><div class="hint">Income, expenses and net cash flow over time</div></div><div class="period-switch"><button class="period-btn active" data-period="monthly">Monthly</button><button class="period-btn" data-period="quarterly">Quarterly</button><button class="period-btn" data-period="yearly">Yearly</button></div></div>
+          <div class="chart-legend"><span><i class="legend-income"></i> Income</span><span><i class="legend-expense"></i> Expenses</span><span><i class="legend-net"></i> Net cash flow</span></div>
+          <div id="performanceChart" class="performance-chart"><div class="chart-empty">Upload a dataset or try sample data to see your financial performance.</div></div>
+        </article>
+        <aside class="card insights-card"><div class="insights-heading"><span>✦</span><div><strong>Kevsight Insights</strong><small>Data-driven observations</small></div></div><div id="insightItems" class="insight-items"><div class="empty-insight">Your business insights will appear here after analysis.</div></div><div class="insight-foot">Insights are generated from the uploaded records.</div></aside>
       </section>
 
-      <section class="card" style="margin-top:18px;">
-        <div class="section-head">
-          <h2 class="section-title">Normalized Records</h2>
-          <div class="controls-row">
-            <select id="typeFilter" class="select-input" aria-label="Filter by type">
-              <option value="all">All Types</option>
-              <option value="inflow">Inflow / Sales</option>
-              <option value="outflow">Outflow</option>
-            </select>
-            <input type="text" id="searchInput" class="search-input" placeholder="Filter description or category..." />
-          </div>
-        </div>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Date</th>
-                <th>Description</th>
-                <th>Category</th>
-                <th>Type</th>
-                <th>Amount</th>
-              </tr>
-            </thead>
-            <tbody id="txBody"></tbody>
-          </table>
-        </div>
+      <section class="bottom-layout">
+        <article class="card transactions-card">
+          <div class="section-head"><div><h2 class="section-title">Recent Transactions</h2><div class="hint">Search and review processed records</div></div><div class="controls-row"><select id="typeFilter" class="select-input" aria-label="Filter by type"><option value="all">All Types</option><option value="inflow">Income</option><option value="outflow">Expense</option></select><input type="text" id="searchInput" class="search-input" placeholder="Search transactions..." /></div></div>
+          <div class="table-wrap"><table><thead><tr><th>Date</th><th>Description</th><th>Category</th><th>Amount</th><th>Status</th></tr></thead><tbody id="txBody"></tbody></table></div>
+          <div class="table-actions"><button type="button" class="ghost" id="exportCsvBtn">Download cleaned CSV</button><span id="recentCount" class="hint">No records loaded</span></div>
+        </article>
+        <article class="card prep-card"><div class="section-head"><div><h2 class="section-title">Data Preparation Centre</h2><div class="hint">Quality checks on your uploaded records</div></div><span class="quality-pill" id="qualityStatus">Awaiting data</span></div>
+          <div class="prep-content"><div class="quality-score"><div class="quality-ring" id="qualityRing"><strong id="qualityScore">—</strong></div><span>Estimated data quality</span></div><div class="quality-stats"><h3>Data Summary</h3><div><span class="quality-good">✓</span> Analysed records <strong id="qualityTotal">0</strong></div><div><span class="quality-good">✓</span> Valid records <strong id="qualityProcessed">0</strong></div><div><span class="quality-warn">!</span> Potential duplicates <strong id="qualityDuplicates">0</strong></div><div><span class="quality-info">i</span> Records flagged <strong id="qualityFlagged">0</strong></div><button type="button" class="ghost" id="exportCleanBtn">↓ Download cleaned file</button></div></div>
+          <div class="preview-heading">Preview (first 5 records)</div><div class="table-wrap preview-table"><table><thead><tr><th>Date</th><th>Description</th><th>Amount</th></tr></thead><tbody id="previewBody"><tr><td colspan="3">No data loaded</td></tr></tbody></table></div>
+        </article>
       </section>
+      <div id="legacyAnalysisData" hidden><div id="catList"></div><ul id="briefList"></ul><div id="flagBox"><div id="flagItems"></div></div><span id="inflowBarLabel"></span><span id="outflowBarLabel"></span><div id="inflowBar"></div><div id="outflowBar"></div></div>
     </div>
 
     <!-- HISTORY VIEW -->
@@ -1148,23 +1151,54 @@ async def home() -> str:
       document.getElementById("authSubmit").textContent = mode === "login" ? "Sign in to Kevsight" : "Create my account";
       document.getElementById("authHint").textContent = mode === "login" ? "Welcome back. Sign in to open your workspace." : "Use a valid email and a password of at least 10 characters.";
       document.getElementById("authPassword").autocomplete = mode === "login" ? "current-password" : "new-password";
+      document.getElementById("accountTypePicker").style.display = mode === "register" ? "" : "none";
       document.getElementById("authError").textContent = "";
     }
-    function showWorkspace(email) {
+    let currentAccountType = "personal";
+    function showWorkspace(email, accountType = "personal") {
+      currentAccountType = accountType === "business" ? "business" : "personal";
       landingPage.style.display = "none";
       appShell.style.display = "block";
+      document.body.dataset.accountType = currentAccountType;
       const brand = document.getElementById("brandDisplay");
-      if (brand) brand.textContent = "Kevsight";
+      if (brand) brand.textContent = currentAccountType === "personal" ? "Personal Workspace" : "Business Workspace";
       const sub = document.querySelector(".brand-sub");
       if (sub) sub.textContent = email;
+      document.querySelectorAll(".nav-btn[data-account-types]").forEach((item) => {
+        item.style.display = item.dataset.accountTypes.split(" ").includes(currentAccountType) ? "" : "none";
+      });
+      const eyebrow = document.querySelector("#analyzeView .page-intro .eyebrow");
+      const title = document.querySelector("#analyzeView .page-intro h1");
+      const intro = document.querySelector("#analyzeView .page-intro p");
+      if (currentAccountType === "personal") {
+        if (eyebrow) eyebrow.textContent = "PERSONAL FINANCE WORKSPACE";
+        if (title) title.textContent = "Understand your income and spending.";
+        if (intro) intro.textContent = "Upload a bank statement or personal finance export to review spending, cash flow and patterns in your money.";
+        document.querySelectorAll("#analyzeView .kpi-label")[0].textContent = "Total Income";
+        const insight = document.querySelector(".insights-heading small");
+        if (insight) insight.textContent = "Personal finance observations";
+        const emptyInsight = document.querySelector(".empty-insight");
+        if (emptyInsight) emptyInsight.textContent = "Your personal finance insights will appear here after analysis.";
+      } else {
+        if (eyebrow) eyebrow.textContent = "BUSINESS FINANCE WORKSPACE";
+        if (title) title.textContent = "Turn business data into clear decisions.";
+        if (intro) intro.textContent = "Upload a statement or sales export to review business cash flow, spending categories and records that need attention.";
+        document.querySelectorAll("#analyzeView .kpi-label")[0].textContent = "Total Income / Sales";
+        const insight = document.querySelector(".insights-heading small");
+        if (insight) insight.textContent = "Business performance observations";
+      }
       loadHistoryFromServer();
     }
     async function checkSession() {
       try {
         const res = await fetch("/api/auth/me");
-        if (res.ok) { const data = await res.json(); showWorkspace(data.user.email); }
+        if (res.ok) { const data = await res.json(); showWorkspace(data.user.email, data.user.account_type); }
       } catch (_) {}
     }
+    document.querySelectorAll("input[name=accountType]").forEach((radio) => radio.addEventListener("change", () => {
+      document.querySelectorAll(".account-type-option").forEach((card) => card.classList.toggle("selected", card.querySelector("input").checked));
+    }));
+    setAuthMode("login");
     document.getElementById("loginTab").addEventListener("click", () => setAuthMode("login"));
     document.getElementById("registerTab").addEventListener("click", () => setAuthMode("register"));
     document.getElementById("navSignIn").addEventListener("click", () => document.getElementById("authSection").scrollIntoView({behavior:"smooth"}));
@@ -1175,10 +1209,10 @@ async def home() -> str:
       const error = document.getElementById("authError");
       button.disabled = true; button.textContent = authMode === "login" ? "Signing in..." : "Creating account..."; error.textContent = "";
       try {
-        const response = await fetch(`/api/auth/${authMode === "login" ? "login" : "register"}`, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({email:document.getElementById("authEmail").value, password:document.getElementById("authPassword").value})});
+        const response = await fetch(`/api/auth/${authMode === "login" ? "login" : "register"}`, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({email:document.getElementById("authEmail").value, password:document.getElementById("authPassword").value, account_type:document.querySelector("input[name=accountType]:checked")?.value || "personal"})});
         const data = await response.json();
         if (!response.ok) throw new Error(data.detail || "Could not complete your request.");
-        showWorkspace(data.user.email);
+        showWorkspace(data.user.email, data.user.account_type);
       } catch (err) { error.textContent = err.message || "Unable to connect. Please try again."; }
       finally { button.disabled = false; button.textContent = authMode === "login" ? "Sign in to Kevsight" : "Create my account"; }
     });
@@ -1329,8 +1363,8 @@ async def home() -> str:
           <td>${escapeHtml(tx.date)}</td>
           <td class="desc-col">${escapeHtml(tx.description)}</td>
           <td><span class="badge badge-cat">${escapeHtml(tx.category)}</span></td>
-          <td><span class="badge ${isIn ? "badge-inflow" : "badge-outflow"}">${escapeHtml(tx.direction)}</span></td>
           <td class="${isIn ? "amt-in" : "amt-out"}">${fmt(tx.amount)}</td>
+          <td><span class="badge ${isIn ? "badge-inflow" : "badge-outflow"}">${isIn ? "Income" : "Expense"}</span></td>
         `;
         txBody.appendChild(tr);
       });
@@ -1349,6 +1383,56 @@ async def home() -> str:
       });
       renderTable(filtered);
     }
+
+    let activeChartPeriod = "monthly";
+    function renderPerformanceChart(rows) {
+      const target = document.getElementById("performanceChart");
+      if (!rows.length) { target.innerHTML = '<div class="chart-empty">No valid dated records available for a trend chart.</div>'; return; }
+      const groups = new Map();
+      rows.forEach(tx => {
+        const d = new Date(tx.date);
+        if (Number.isNaN(d.getTime())) return;
+        let key, label;
+        if (activeChartPeriod === "yearly") { key = String(d.getFullYear()); label = key; }
+        else if (activeChartPeriod === "quarterly") { const q = Math.floor(d.getMonth()/3)+1; key = `${d.getFullYear()}-Q${q}`; label = `Q${q} ${String(d.getFullYear()).slice(-2)}`; }
+        else { key = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}`; label = d.toLocaleString(undefined,{month:"short"}); }
+        if (!groups.has(key)) groups.set(key,{label,income:0,expense:0});
+        const g=groups.get(key); if(tx.direction==="inflow") g.income+=Number(tx.amount||0); else g.expense+=Number(tx.amount||0);
+      });
+      const vals=[...groups.entries()].sort((a,b)=>a[0].localeCompare(b[0])).slice(-12).map(x=>x[1]);
+      if (!vals.length) { target.innerHTML='<div class="chart-empty">No dated records available for this chart.</div>'; return; }
+      const max=Math.max(1,...vals.flatMap(v=>[v.income,v.expense]));
+      target.innerHTML='<div class="chart-columns">'+vals.map(v=>`<div class="chart-group"><span class="chart-bar income" style="height:${Math.max(1,v.income/max*88)}%" title="Income ${fmt(v.income)}"></span><span class="chart-bar expense" style="height:${Math.max(1,v.expense/max*88)}%" title="Expenses ${fmt(v.expense)}"></span><small class="chart-month">${escapeHtml(v.label)}</small></div>`).join('')+'</div>';
+    }
+    function renderInsights(data) {
+      const el=document.getElementById("insightItems"), s=data.summary||{}, rows=data.transactions||[], cats=data.categories||[], flags=data.flagged_items||[];
+      const items=[];
+      const inflow=Number(s.total_inflow||0), outflow=Number(s.total_outflow||0), net=Number(s.net_cash_flow||0);
+      if(inflow>0) items.push({icon:"↗",title:"Income recorded",body:`Total income across ${s.transaction_count||rows.length} processed records is ${fmt(inflow)}.`,tag:"Performance"});
+      if(outflow>0) items.push({icon:"!",title:"Expense activity",body:`Expenses total ${fmt(outflow)}${inflow>0?`, equal to ${(outflow/inflow*100).toFixed(1)}% of recorded income`:""}.`,tag:"Cost monitoring"});
+      items.push({icon:net>=0?"✓":"!",title:net>=0?"Positive net cash movement":"Negative net cash movement",body:`Net cash movement is ${fmt(net)} based on the records provided.`,tag:"Cash flow"});
+      if(cats.length) items.push({icon:"▦",title:"Largest expense category",body:`${cats[0].category} is the largest identified expense category at ${fmt(cats[0].total_outflow)}.`,tag:"Category insight"});
+      if(flags.length) items.push({icon:"⚑",title:"Records need review",body:`${flags.length} fee or potential duplicate record(s) were flagged. Review them before making adjustments.`,tag:"Data review"});
+      if(!items.length) items.push({icon:"i",title:"More data needed",body:"Kevsight could not identify enough valid financial records to generate observations.",tag:"Information"});
+      el.innerHTML=items.slice(0,5).map(x=>`<div class="insight-item"><span class="insight-icon">${x.icon}</span><div><strong>${escapeHtml(x.title)}</strong><p>${escapeHtml(x.body)}</p><span class="insight-tag">${escapeHtml(x.tag)}</span></div></div>`).join('');
+    }
+    function renderDataQuality(rows, data) {
+      const total=rows.length, flags=(data.flagged_items||[]).length;
+      const keys=new Set(); let duplicates=0;
+      rows.forEach(tx=>{const k=[tx.date,String(tx.description||'').trim().toLowerCase(),Number(tx.amount||0),tx.direction].join('|');if(keys.has(k))duplicates++;else keys.add(k);});
+      const score=total?Math.max(0,Math.round(100-(duplicates/total*60)-(flags/total*15))):0;
+      document.getElementById('qualityScore').textContent=total?`${score}%`:'—';
+      document.getElementById('qualityRing').style.background=`conic-gradient(${score>=85?'#16a36a':score>=65?'#d97706':'#dc4444'} ${score*3.6}deg,var(--border) 0deg)`;
+      document.getElementById('qualityTotal').textContent=total;
+      document.getElementById('qualityProcessed').textContent=total;
+      document.getElementById('qualityDuplicates').textContent=duplicates;
+      document.getElementById('qualityFlagged').textContent=flags;
+      document.getElementById('qualityStatus').textContent=total?(score>=85?'Good quality':score>=65?'Review suggested':'Needs review'):'Awaiting data';
+      document.getElementById('recentCount').textContent=`${total} records`;
+      const preview=document.getElementById('previewBody');
+      preview.innerHTML=rows.slice(0,5).map(tx=>`<tr><td>${escapeHtml(tx.date)}</td><td>${escapeHtml(tx.description)}</td><td>${fmt(tx.amount)}</td></tr>`).join('')||'<tr><td colspan="3">No data loaded</td></tr>';
+    }
+    document.querySelectorAll('.period-btn').forEach(btn=>btn.addEventListener('click',()=>{activeChartPeriod=btn.dataset.period;document.querySelectorAll('.period-btn').forEach(b=>b.classList.toggle('active',b===btn));renderPerformanceChart(currentTransactions);}));
 
     function renderReport(data) {
       lastReportData = data;
@@ -1431,6 +1515,9 @@ async def home() -> str:
       document.getElementById("searchInput").value = "";
       document.getElementById("typeFilter").value = "all";
       renderTable(currentTransactions);
+      renderPerformanceChart(currentTransactions);
+      renderInsights(data);
+      renderDataQuality(currentTransactions, data);
     }
 
     function pushHistory(sourceName, report) {
@@ -1479,6 +1566,9 @@ async def home() -> str:
       renderHistory();
       showToast("History cleared");
     });
+
+    document.getElementById("exportCsvTopBtn").addEventListener("click", () => document.getElementById("exportCsvBtn").click());
+    document.getElementById("exportCleanBtn").addEventListener("click", () => document.getElementById("exportCsvBtn").click());
 
     document.getElementById("exportCsvBtn").addEventListener("click", () => {
       if (!currentTransactions.length) {
